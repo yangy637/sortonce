@@ -14,6 +14,7 @@ from sortonce import seed_data
 from sortonce.agents import classify, estimate_tokens
 from sortonce.demo import run_demo
 from sortonce.local_backend import LocalBackend
+from sortonce.meko_client import MekoBackend, MekoError, _extract_hits
 from sortonce.seed_data import Incident
 
 
@@ -114,6 +115,81 @@ class TestDemoFlow(unittest.TestCase):
                            m["retrieved_slice_chars"])
         self.assertGreater(m["context_reduction_x"], 5)
         self.assertEqual(m["incident2_path"], "recall")
+
+
+class TestMekoResponseShapes(unittest.TestCase):
+    """Shapes recorded from live Meko Cloud responses, 2026-12-22."""
+
+    def stub_backend(self, payloads):
+        backend = MekoBackend(api_key="test-key", datapack_id="dp-1")
+        backend.conversation_id = "conv-1"
+        calls = []
+
+        def fake_call_tool(name, arguments):
+            calls.append((name, arguments))
+            return payloads[name]
+
+        backend.call_tool = fake_call_tool
+        return backend, calls
+
+    def test_context_search_results_nesting(self):
+        backend, calls = self.stub_backend({"context_search": {
+            "results": {
+                "memory": [{"id": "m1", "memory": "VERIFIED FIX x",
+                            "score": 0.9}],
+                "knowledge_base": [{"id": "k1", "chunk_text": "SOP chunk",
+                                    "rerank_score": 0.49}],
+                "conversation": {"hits": [{"id": "c1", "text": "turn"}],
+                                 "thread": []},
+            },
+            "token_savings": {"total_tokens": 10000},
+            "match_quality": "high",
+        }})
+        buckets = backend.context_search("q", agent_id="a", limit=5)
+        self.assertEqual(buckets["memory"][0]["id"], "m1")
+        self.assertEqual(buckets["knowledge_base"][0]["text"], "SOP chunk")
+        self.assertEqual(buckets["conversation"][0]["id"], "c1")
+        # conversation_id + datapack_id injected for trace nesting
+        args = calls[0][1]
+        self.assertEqual(args["conversation_id"], "conv-1")
+        self.assertEqual(args["datapack_id"], "dp-1")
+
+    def test_memory_get_all_shape(self):
+        # Live shape: memory body under "data", not "text".
+        hits = _extract_hits({"memories": [{"id": "m1", "data": "t",
+                                            "agent_id": "a"}],
+                              "total": 1})
+        self.assertEqual(hits, [{"id": "m1", "text": "t", "score": 0}])
+
+    def test_error_payload_raises(self):
+        backend = MekoBackend(api_key="test-key", datapack_id="dp-1")
+        backend._ensure_initialized = lambda: None
+        backend._rpc = lambda method, params: {
+            "content": [{"type": "text", "text":
+                         '{"error": "conversation_id_required",'
+                         ' "detail": "Pass conversation_id"}'}],
+            "isError": False,
+        }
+        with self.assertRaises(MekoError):
+            backend.call_tool("datapack_search", {"name": "sortonce"})
+
+    def test_metadata_serialised_and_plan_padded(self):
+        backend, calls = self.stub_backend({
+            "memory_add": {"id": "m1"},
+            "conversation_create": {"id": "conv-a"},
+            "conversation_add_message": {"id": "msg1"},
+        })
+        backend.memory_add("text", agent_id="a",
+                           metadata={"incident_id": "INC-1"})
+        self.assertIsInstance(calls[0][1]["metadata"], str)
+        backend.conversation_add_message(
+            "conv-1", "in", "out", agent_id="a", plan=["only one"])
+        # Routed to agent a's own conversation (ownership enforced live),
+        # plan padded to the schema's 2-4 items, deterministic seed.
+        add = [c for c in calls if c[0] == "conversation_add_message"][0]
+        self.assertEqual(add[1]["conversation_id"], "conv-a")
+        self.assertEqual(len(add[1]["plan"]), 2)
+        self.assertTrue(add[1]["seed"].startswith("sortonce-"))
 
 
 class TestTokenEstimate(unittest.TestCase):
