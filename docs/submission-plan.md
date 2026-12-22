@@ -10,32 +10,34 @@ Theme: 02 Agentic support — "Never Solve It Twice".
 
 ## Done (2026-12-22)
 
-- [x] Prototype built and tested locally (14 unit tests passing)
+- [x] Prototype built and tested locally (18 unit tests passing)
 - [x] Demo runs end-to-end on the local fallback backend
 - [x] Meko MCP tool names/arguments verified against official docs
 - [x] README with architecture, Meko-feature mapping, measured metrics
-- [x] Local git repo with initial commit (not pushed anywhere)
+- [x] Registered on HackerEarth (solo), email verified
+- [x] Meko Cloud free account + API key (key in Secure Vault / env only,
+      never in the repo); `sortonce` datapack created in the portal
+- [x] Public GitHub repo: https://github.com/yangy637/sortonce
+- [x] **Live run against Meko Cloud verified** (2026-12-22): SOP upload
+      + indexing 63 s first time; incident 1 SOP-guided 6 steps;
+      incident 2 recall path 2 steps citing INC-2026-1201 fix
+      (score 0.70); incident 3 SOP-guided; 3 fixes promoted; handover
+      artifact read back identical; retrieved slice 4,147 chars vs
+      41,127 raw (9.9x, tokens estimated); self-learning quality 89%.
+      Response-shape fixes from the live run are in `meko_client.py`
+      (conversation_id required on nearly every tool, per-agent
+      conversation ownership, `chunk_text`/`data` body fields,
+      error-payload detection, metadata as JSON string).
 
 ## Remaining steps
 
-1. **Register** on HackerEarth for ContextCon (solo, team of 1) and get
-   free Meko access. Needs Rahman: account sign-up / login.
-2. **Meko Cloud account + API key** (https://cloud.mekodata.ai,
-   Settings > API Keys). Needs Rahman: sign-up; key goes in env
-   `MEKO_API_KEY` only, never in the repo.
-3. **Live run against Meko Cloud**: `MEKO_API_KEY=... python3 run_demo.py`.
-   Verify datapack creation, SOP indexing, context_search buckets,
-   memory_promote, artifact round-trip, selflearning_status. Fix any
-   response-shape surprises in `meko_client.py` extractors. Capture the
-   real retrieved-slice numbers and update README metrics if they differ.
-   Mind free-tier quotas (1,000 memory searches / context searches,
-   10,000 memory adds — plenty for this demo).
-4. **Public GitHub repo** (needs Rahman's go-ahead): create
-   `yangy637/sortonce`, push, confirm README renders, no secrets in
-   history.
-5. **Demo video < 5 minutes** (script outline below). Record terminal +
-   Meko portal side by side so judges see the datapack fill up.
-6. **Submit on HackerEarth** before the deadline: video link, public repo
+1. **Demo video < 5 minutes** (script outline below). Record terminal +
+   Meko portal side by side so judges see the datapack fill up. Note:
+   the live datapack already contains demo memories from verification
+   runs, so incident 1 may recall instead of starting empty on camera;
+   either narrate that honestly or record the offline fallback for the
+   day-1 beat and the live portal for recall/promotion.
+2. **Submit on HackerEarth** before the deadline: video link, public repo
    link, docs (README + this plan's metrics). Submit at least a day early;
    do not ride the 2027-01-18 15:59 Shanghai deadline.
 
@@ -51,15 +53,19 @@ Theme: 02 Agentic support — "Never Solve It Twice".
   citing INC-2026-1201, 6 steps → 2 steps. This is the money shot.
 - 3:15–4:00 Handover: promotion to shared knowledge, artifact report,
   read-back. Incident 3 quick cut (different class, SOP routing).
-- 4:00–4:40 Metrics: 41,127 chars of raw history vs 1,999-char retrieved
-  slice (20.6×), token tracking, self-learning status.
+- 4:00–4:40 Metrics: 41,127 chars of raw history vs 4,147-char live
+  retrieved slice (9.9×), token tracking, self-learning status (89%).
 - 4:40–5:00 Close: only verified fixes get shared; governance is why
   agents can trust the memory. Theme fit line.
 
 ## Risks / open questions
 
-- Meko response shapes for search buckets are parsed defensively but not
-  yet exercised against the live cloud (no API key yet) — step 3 settles it.
-- Knowledge-base indexing is async; the client polls
-  `knowledgebase_document_status`, but first search may still lag.
+- Knowledge-base indexing is async (63 s for the SOP on first upload);
+  the client polls `knowledgebase_document_status` to completion.
+- `datapack_create` via MCP returned INTERNAL_ERROR on 2026-12-22 with
+  two datapacks already on the free account (possible free-tier cap);
+  the demo's find-or-create path is verified for existing datapacks,
+  creation is verified only via the portal.
+- Re-running the demo adds duplicate incident/fix memories (memory_add
+  does not dedup identical text); conversation turns dedup by seed.
 - People's Choice ($1,000) needs community votes; not counted on.
