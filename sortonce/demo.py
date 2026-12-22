@@ -11,13 +11,15 @@ to shared knowledge and stores the report as an artifact.
 """
 from __future__ import annotations
 
+import time
+
 from . import seed_data
 from .agents import (DiagnosticianAgent, HandoverAgent, InspectorAgent,
                      estimate_tokens)
 from .meko_client import backend_from_env
 
 
-def run_demo(backend=None, verbose=True) -> dict:
+def run_demo(backend=None, verbose=True, datapack_name="sortonce") -> dict:
     backend = backend or backend_from_env()
     log = print if verbose else (lambda *a, **k: None)
 
@@ -30,16 +32,22 @@ def run_demo(backend=None, verbose=True) -> dict:
             "against Meko Cloud.")
     log("=" * 72)
 
-    datapack_id = backend.ensure_datapack("sortonce")
+    run_started = time.monotonic()
+    datapack_id = backend.ensure_datapack(datapack_name)
     log(f"\n[setup] datapack: {datapack_id}")
-    upload = backend.knowledgebase_upload_document(
-        "scanner-sop.md", seed_data.SOP_DOCUMENT.encode("utf-8"))
-    log(f"[setup] SOP uploaded to knowledge base: {upload}")
+    # Conversation first: Meko tools require conversation_id for trace
+    # nesting (live-verified), including the knowledge-base upload.
     conversation_id = backend.conversation_create(
         agent_id="sortonce-inspector",
         session_id="sortonce-demo-session",
         title="SortOnce incident handling (synthetic demo)")
     log(f"[setup] conversation: {conversation_id}")
+    upload_started = time.monotonic()
+    upload = backend.knowledgebase_upload_document(
+        "scanner-sop.md", seed_data.SOP_DOCUMENT.encode("utf-8"))
+    upload_seconds = round(time.monotonic() - upload_started, 1)
+    log(f"[setup] SOP uploaded to knowledge base: {upload} "
+        f"({upload_seconds}s incl. indexing poll)")
 
     inspector = InspectorAgent(backend, conversation_id)
     diagnostician = DiagnosticianAgent(backend, conversation_id)
@@ -92,6 +100,9 @@ def run_demo(backend=None, verbose=True) -> dict:
         "incident1_steps": diagnoses[0].steps,
         "incident2_steps": diagnoses[1].steps,
         "incident2_path": diagnoses[1].path,
+        "sop_upload_state": upload.get("state"),
+        "sop_upload_seconds": upload_seconds,
+        "total_run_seconds": round(time.monotonic() - run_started, 1),
     }
     if metrics["retrieved_slice_chars"]:
         metrics["context_reduction_x"] = round(

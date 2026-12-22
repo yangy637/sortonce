@@ -52,9 +52,11 @@ def _find_first(obj, keys):
 def _extract_hits(payload) -> list:
     """Normalise a search response into [{id, text, score}] defensively.
 
-    Meko returns ranked results; field naming for the text body varies by
-    bucket (memory text vs knowledge chunk), so accept the documented-ish
-    variants rather than assuming one shape.
+    Shapes verified live against Meko Cloud (2026-12-22):
+    memory_get_all -> {"memories": [...]};
+    context_search -> {"results": {"memory": [...],
+    "knowledge_base": [...], "conversation": {"hits": [...]}}}.
+    Field naming for the text body varies by bucket, so accept variants.
     """
     results = None
     if isinstance(payload, dict):
@@ -71,8 +73,10 @@ def _extract_hits(payload) -> list:
         if not isinstance(item, dict):
             continue
         text = None
-        for key in ("text", "content", "memory", "chunk", "snippet",
-                    "document_text"):
+        # Live-verified: memory bodies under "data" (memory_get_all) or
+        # "memory" (search), knowledge chunks under "chunk_text".
+        for key in ("data", "chunk_text", "text", "content", "memory",
+                    "chunk", "snippet", "document_text"):
             if isinstance(item.get(key), str) and item[key].strip():
                 text = item[key]
                 break
@@ -82,7 +86,8 @@ def _extract_hits(payload) -> list:
             "id": item.get("id") or item.get("memory_id")
                   or item.get("document_id") or "",
             "text": text,
-            "score": item.get("score", item.get("raw_similarity_score", 0)),
+            "score": item.get("score", item.get(
+                "rerank_score", item.get("raw_similarity_score", 0))),
         })
     return hits
 
@@ -93,11 +98,24 @@ class MekoBackend:
     name = "Meko Cloud (https://mcp.mekodata.ai/mcp)"
 
     def __init__(self, api_key: str | None = None,
-                 datapack_id: str | None = None) -> None:
+                 datapack_id: str | None = None,
+                 auth_hook=None) -> None:
+        """auth_hook, when given, is called with each urllib Request to
+        attach credentials (e.g. a credential-exchange surrogate) instead
+        of a raw MEKO_API_KEY bearer token. Judges use the env key path."""
         self.api_key = api_key or os.environ.get("MEKO_API_KEY", "")
-        if not self.api_key:
+        self.auth_hook = auth_hook
+        if not self.api_key and auth_hook is None:
             raise MekoError("MEKO_API_KEY is not set")
         self.datapack_id = datapack_id or os.environ.get("MEKO_DATAPACK_ID")
+        self.conversation_id = None
+        self._bootstrap_conversation_id = None
+        # Live-verified: a conversation belongs to the agent that created
+        # it; add_message with another agent_id is rejected
+        # (agent_id_mismatch). Each agent therefore gets its own
+        # conversation in the same datapack, linked by session naming.
+        self._conversations_by_agent = {}
+        self._main_session_id = None
         self._session_id = None
         self._rpc_id = 0
         self._initialized = False
@@ -106,13 +124,22 @@ class MekoBackend:
     def _post(self, payload: dict) -> dict | None:
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(MCP_URL, data=body, method="POST")
-        req.add_header("Authorization", f"Bearer {self.api_key}")
+        if self.auth_hook is not None:
+            self.auth_hook(req)
+        else:
+            req.add_header("Authorization", f"Bearer {self.api_key}")
         req.add_header("User-Agent", USER_AGENT)
         req.add_header("Content-Type", "application/json")
         req.add_header("Accept", "application/json, text/event-stream")
         if self._session_id:
             req.add_header("Mcp-Session-Id", self._session_id)
-        with urllib.request.urlopen(req, timeout=60) as resp:
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                raise MekoError("MCP endpoint redirected; refusing")
+
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(req, timeout=60) as resp:
             sid = resp.headers.get("Mcp-Session-Id")
             if sid:
                 self._session_id = sid
@@ -162,32 +189,82 @@ class MekoBackend:
                            {"name": name, "arguments": arguments})
         if result.get("isError"):
             raise MekoError(f"tool {name} error: {result}")
+        payload = None
         if isinstance(result.get("structuredContent"), (dict, list)):
-            return result["structuredContent"]
-        for block in result.get("content", []):
-            if block.get("type") == "text":
-                try:
-                    return json.loads(block["text"])
-                except (json.JSONDecodeError, KeyError):
-                    return {"text": block.get("text", "")}
-        return result
+            payload = result["structuredContent"]
+        else:
+            for block in result.get("content", []):
+                if block.get("type") == "text":
+                    try:
+                        payload = json.loads(block["text"])
+                    except (json.JSONDecodeError, KeyError):
+                        payload = {"text": block.get("text", "")}
+                    break
+        if payload is None:
+            payload = result
+        # Live-verified: tool errors also arrive as a plain payload
+        # {"error": "...", "detail": "..."} with isError=false.
+        if isinstance(payload, dict) and isinstance(
+                payload.get("error"), str) and payload["error"]:
+            raise MekoError(
+                f"tool {name} error: {payload['error']}: "
+                f"{payload.get('detail', '')}".rstrip(": "))
+        return payload
 
     def _dp(self, args: dict) -> dict:
+        """Inject datapack_id and conversation_id.
+
+        Live-verified 2026-12-22: nearly every tool (memory_*, context_
+        search, knowledgebase_*, artifact_*, even datapack_search)
+        requires conversation_id for trace nesting and returns
+        {"error": "conversation_id_required"} without it.
+        """
+        if self.datapack_id:
+            args.setdefault("datapack_id", self.datapack_id)
+        cid = self.conversation_id or self._bootstrap_conversation_id
+        if cid:
+            args.setdefault("conversation_id", cid)
+        return args
+
+    def _datapack_only(self, args: dict) -> dict:
+        """conversation_create rejects a conversation_id argument
+        (live-verified pydantic validation error)."""
         if self.datapack_id:
             args.setdefault("datapack_id", self.datapack_id)
         return args
+
+    def _bootstrap(self) -> str:
+        """A conversation in the default datapack, for datapack lookup
+        before the demo conversation exists."""
+        if not self._bootstrap_conversation_id:
+            resp = self.call_tool("conversation_create", {
+                "agent_id": "sortonce-bootstrap",
+                "session_id": "sortonce-bootstrap-session",
+                "title": "SortOnce bootstrap (datapack lookup)",
+            })
+            cid = _find_first(resp, ["conversation_id", "id"])
+            if not cid:
+                raise MekoError(f"bootstrap conversation failed: {resp}")
+            self._bootstrap_conversation_id = cid
+        return self._bootstrap_conversation_id
 
     # -- datapack ---------------------------------------------------------
     def ensure_datapack(self, name: str) -> str:
         if self.datapack_id:
             return self.datapack_id
-        found = self.call_tool("datapack_search", {"name": name, "limit": 5})
-        dp_id = _find_first(found, ["datapack_id", "id"])
-        # datapack_search with exact name: only trust it if name matches
-        if dp_id and name in json.dumps(found):
-            self.datapack_id = dp_id
-            return dp_id
-        created = self.call_tool("datapack_create", {"name": name})
+        self._bootstrap()
+        found = self.call_tool("datapack_search",
+                               self._dp({"name": name, "limit": 5}))
+        # Live shape: {"datapacks": [{"datapack_id": ..., 
+        # "datapack_name": ...}]}. Only trust an exact name match.
+        if isinstance(found, dict):
+            for entry in found.get("datapacks", []):
+                if isinstance(entry, dict) and \
+                        entry.get("datapack_name") == name:
+                    self.datapack_id = entry["datapack_id"]
+                    return self.datapack_id
+        created = self.call_tool("datapack_create",
+                                 self._dp({"name": name}))
         dp_id = _find_first(created, ["datapack_id", "id"])
         if not dp_id:
             raise MekoError(f"datapack_create returned no id: {created}")
@@ -196,26 +273,55 @@ class MekoBackend:
 
     # -- conversations ----------------------------------------------------
     def conversation_create(self, agent_id, session_id, title):
-        resp = self.call_tool("conversation_create", self._dp({
+        resp = self.call_tool("conversation_create", self._datapack_only({
             "agent_id": agent_id, "session_id": session_id, "title": title,
         }))
         cid = _find_first(resp, ["conversation_id", "id"])
         if not cid:
             raise MekoError(f"conversation_create returned no id: {resp}")
+        self.conversation_id = cid
+        self._main_session_id = session_id
+        self._conversations_by_agent[agent_id] = cid
+        return cid
+
+    def _conversation_for_agent(self, agent_id):
+        cid = self._conversations_by_agent.get(agent_id)
+        if cid:
+            return cid
+        resp = self.call_tool("conversation_create", self._datapack_only({
+            "agent_id": agent_id,
+            "session_id": f"{self._main_session_id or 'sortonce'}-{agent_id}",
+            "title": f"SortOnce {agent_id} (synthetic demo)",
+        }))
+        cid = _find_first(resp, ["conversation_id", "id"])
+        if not cid:
+            raise MekoError(f"conversation_create returned no id: {resp}")
+        self._conversations_by_agent[agent_id] = cid
         return cid
 
     def conversation_add_message(self, conversation_id, input_text,
                                  output_text, agent_id, reasoning=None,
                                  plan=None):
+        # Route to the writing agent's own conversation (ownership is
+        # enforced server-side); the passed id is the main conversation.
+        own_cid = self._conversation_for_agent(agent_id)
+        # Deterministic seed: re-running the demo does not duplicate turns.
+        seed = hashlib.sha256(
+            f"{own_cid}|{agent_id}|{input_text}|{output_text}"
+            .encode("utf-8")).hexdigest()
         args = {
-            "conversation_id": conversation_id,
+            "conversation_id": own_cid,
             "input": input_text, "output": output_text,
             "agent_id": agent_id,
-            "seed": f"sortonce-{uuid.uuid4().hex}",
+            "seed": f"sortonce-{seed}",
         }
         if reasoning:
             args["reasoning"] = reasoning
         if plan:
+            # Schema: plan is a list of 2-4 actions.
+            plan = list(plan)[:4]
+            while len(plan) < 2:
+                plan.append("Store the outcome in shared memory")
             args["plan"] = plan
         resp = self.call_tool("conversation_add_message", self._dp(args))
         return _find_first(resp, ["message_id", "id"]) or ""
@@ -224,7 +330,9 @@ class MekoBackend:
     def memory_add(self, text, agent_id, metadata=None):
         args = {"text": text, "agent_id": agent_id}
         if metadata:
-            args["metadata"] = metadata
+            # Schema: metadata is a JSON string, not an object.
+            args["metadata"] = (metadata if isinstance(metadata, str)
+                                else json.dumps(metadata))
         resp = self.call_tool("memory_add", self._dp(args))
         return _find_first(resp, ["memory_id", "id"]) or ""
 
@@ -309,9 +417,13 @@ class MekoBackend:
             "query": query, "agent_id": agent_id, "limit": limit,
         }))
         buckets = {"memory": [], "knowledge_base": [], "conversation": []}
-        if isinstance(resp, dict):
+        # Live shape: {"results": {"memory": [...], "knowledge_base":
+        # [...], "conversation": {"hits": [...], "thread": [...]}},
+        # "token_savings": {...}, "match_quality": ...}
+        results = resp.get("results", resp) if isinstance(resp, dict) else {}
+        if isinstance(results, dict):
             for bucket in buckets:
-                sub = resp.get(bucket)
+                sub = results.get(bucket)
                 if isinstance(sub, dict):
                     buckets[bucket] = _extract_hits(sub)
                 elif isinstance(sub, list):

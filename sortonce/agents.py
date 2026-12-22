@@ -133,15 +133,29 @@ class DiagnosticianAgent:
             f"{failure_class.replace('_', ' ')} scanner {incident.scanner} "
             f"read rate drop verified fix {incident.operator_note}")
         buckets = self.backend.context_search(
-            query, agent_id=DIAGNOSTICIAN, limit=5)
+            query, agent_id=DIAGNOSTICIAN, limit=10)
         memory_hits = buckets.get("memory", [])
         kb_hits = buckets.get("knowledge_base", [])
+
+        def verified_in(hits):
+            return [h for h in hits
+                    if "VERIFIED FIX" in h["text"]
+                    and failure_class.replace("_", " ")
+                    in h["text"].lower()]
+
+        verified = verified_in(memory_hits + kb_hits)
+        if not verified:
+            # Incident summaries can outrank the fix memory in a broad
+            # search (live-verified); ask memory directly for the fix.
+            targeted = self.backend.memory_search(
+                f"VERIFIED FIX {failure_class.replace('_', ' ')} "
+                f"scanner {incident.scanner}",
+                agent_id=DIAGNOSTICIAN, limit=10)
+            seen = {h.get("id") for h in memory_hits}
+            memory_hits += [h for h in targeted if h.get("id") not in seen]
+            verified = verified_in(memory_hits)
         retrieved = memory_hits + kb_hits
         retrieved_chars = sum(len(h["text"]) for h in retrieved)
-
-        verified = [h for h in retrieved
-                    if "VERIFIED FIX" in h["text"]
-                    and failure_class.replace("_", " ") in h["text"].lower()]
         if verified:
             best = verified[0]
             trace = (
@@ -169,9 +183,10 @@ class DiagnosticianAgent:
         else:
             steps, action = SCRATCH_PLAYBOOK[failure_class]
             trace = (
-                f"Shared memory and knowledge base both empty for this "
-                f"signature. Running the {len(steps)}-step from-scratch "
-                f"checklist; outcome will be stored as the first memory.")
+                f"No verified fix or SOP chunk matched this signature "
+                f"({len(memory_hits)} memory hit(s) checked). Running "
+                f"the {len(steps)}-step from-scratch checklist; outcome "
+                f"will be stored so the next shift recalls instead.")
             diag = Diagnosis(
                 incident.incident_id, failure_class, confidence,
                 "from_scratch", action=action, decision_trace=trace,
