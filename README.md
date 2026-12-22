@@ -46,10 +46,12 @@ flowchart LR
   verified fix; `memory_search` / `context_search` recall them across
   agents and shifts. The Diagnostician is *forbidden* from diagnosing
   before searching.
-- **Conversations** — one stored conversation per operations period
-  (`conversation_create` with a dedup `session_id`); every agent turn is
-  saved with `conversation_add_message`, including raw operator notes and
-  log excerpts, so the full thread is replayable.
+- **Conversations** — each agent writes to its own stored conversation
+  (`conversation_create` with a dedup `session_id`; Meko enforces
+  conversation ownership per agent, live-verified), all in the same
+  datapack; every turn is saved with `conversation_add_message`,
+  including raw operator notes and log excerpts, with deterministic
+  seeds so re-runs do not duplicate turns.
 - **Decision tracing** — each diagnosis turn carries `reasoning` (which
   prior incident was relied on, hit id and score, or why memory was empty)
   and `plan`. "Why did the agent do that?" is answerable in one lookup.
@@ -81,28 +83,36 @@ is a small stdlib-only MCP (streamable HTTP, JSON-RPC 2.0) client.
 
 ## Measured demo results
 
-From `python3 run_demo.py` on the synthetic seed data (local fallback
-backend; character counts are measured, token counts are a ~4 chars/token
-estimate):
+Live against Meko Cloud on 2026-12-22 (free tier, `sortonce` datapack,
+synthetic seed data; character counts measured, token counts are a
+~4 chars/token estimate):
 
-- Incident 1 (dirty scanner head, day 1): no memory yet → SOP-guided
-  checklist, **6 diagnostic steps**, verified fix stored.
+- SOP upload + indexing completed in **63 s** on first upload
+  (`knowledgebase_upload_document` presigned flow, polled to
+  `completed`); re-runs return `already_uploaded` in under a second.
+- Incident 1 (dirty scanner head, day 1): SOP-guided checklist,
+  **6 diagnostic steps**, verified fix stored as memory.
 - Incident 2 (same fault, day 3, different shift): **recall path,
-  2 diagnostic steps**, decision trace cites the INC-2026-1201 fix.
+  2 diagnostic steps**; decision trace cites the INC-2026-1201 verified
+  fix (hit score 0.70). Full live run: 27.5 s wall clock.
 - Incident 3 (torn/wet barcode): classified `damaged_barcode`, routed to
   manual keying per SOP; line kept running.
-- Handover: 3 verified fixes promoted to shared knowledge; report artifact
-  stored and read back byte-identical.
+- Handover: 3 verified fixes promoted to shared knowledge; report
+  artifact (929 chars) stored and read back identical.
+- `selflearning_status` after the run: search quality 89%
+  (8 of 9 searches rated high).
 
-Context-size comparison, measured on the same run:
+Context-size comparison, measured on the live run:
 
 | Approach | Context fed to the agent |
 |---|---|
 | Naive "stuff all history" (720 raw shift log lines) | 41,127 chars (~10,282 tokens est.) |
-| Retrieved slice for incident 2 (memory + SOP hits) | 1,999 chars (~500 tokens est.) |
+| Retrieved slice for incident 2 (memory + SOP hits) | 4,147 chars (~1,037 tokens est.) |
 
-That is a **20.6× smaller** context for the recall diagnosis — and the
+That is a **9.9× smaller** context for the recall diagnosis — and the
 retrieved slice contains the *proven fix*, not 720 lines of noise.
+(The offline fallback backend reproduces the same story with keyword
+retrieval: 1,999-char slice, 20.6×, because it returns fewer hits.)
 
 ## Run it
 
@@ -139,7 +149,7 @@ sortonce/
   local_backend.py in-memory fallback, same interface
   seed_data.py     synthetic incidents, SOP, raw shift logs
   demo.py          end-to-end story + measured metrics
-tests/             14 unittest cases (classification, recall, handover)
+tests/             18 unittest cases (classification, recall, handover)
 docs/submission-plan.md
 ```
 
